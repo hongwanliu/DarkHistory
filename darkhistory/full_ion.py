@@ -29,7 +29,7 @@ def save_h5_dict(fn, d):
 ### FOR OBTAINING THE LOW REDSHIFT EVOLUTION OF A GIVEN ENERGY INJECTION MODEL
 def evolve_at_lowz(
     primary='elec', DM_process='decay', mDM=None, lifetime=None, sigmav=None, 
-    initial_spec_phot=None, start_rs=4.0, end_rs=1.0, dlnz=0.008,
+    initial_spec_phot=None, start_rs=4.0, end_rs=1.0, dlnz=0.008, struct_boost=None,
     save_dir=None, verbose=True, tworegime=True,
     include_heating=True, include_y_in_dist=True, single_step_inj=False, no_inj=False,
     include_photoion=False, include_PP=True, include_positrons=False,
@@ -59,6 +59,8 @@ def evolve_at_lowz(
         Ending redshift for evolution.
     dlnz: float
         Log redshift step for evolution.
+    struct_boost : function, optional
+        Energy injection boost factor due to structure formation.
     save_dir: string
         Directory at which to save the file.
     verbose: bool
@@ -107,6 +109,8 @@ def evolve_at_lowz(
     # heating rate list
     if include_heating:
         heat_rate_list = np.zeros_like(rs_list)
+        heat_pri_only = np.zeros_like(rs_list) # WQ: for testing primary injection heating
+        heat_comp_only = np.zeros_like(rs_list) # WQ: for testing CS secondary heating
 
     # Load photon/electron energy arrays and compton scattering tables.
     # If the tables don't exist, build and save them.
@@ -189,7 +193,8 @@ def evolve_at_lowz(
         print("Starting main calculation...")
 
     if single_step_inj or no_inj:
-        inj_rs_list = np.array([start_rs])
+        test_ind = 0
+        inj_rs_list = rs_list[test_ind:test_ind+1] # np.array([start_rs])
     else:
         inj_rs_list = rs_list
 
@@ -221,17 +226,21 @@ def evolve_at_lowz(
         if no_inj:
             n_primary_inj = 0
         else:
+            # If struct_boost is none, just set to 1.
+            if struct_boost is None:
+                def struct_boost(rs):
+                    return 1.
             if DM_process == 'decay':
                 n_primary_inj = (
                     2 * dt_inj / mDM * phys.inj_rate(
                         DM_process, rs_inj, mDM=mDM, lifetime=lifetime, sigmav=sigmav
-                    ) 
+                    ) * struct_boost(rs_inj)
                 ) / (phys.nB * rs_inj**3)
             else:
                 n_primary_inj = (
                     dt_inj / mDM * phys.inj_rate(
                         DM_process, rs_inj, mDM=mDM, lifetime=lifetime, sigmav=sigmav
-                    ) 
+                    ) * struct_boost(rs_inj)
                 ) / (phys.nB * rs_inj**3)
 
         # If electrons are being injected
@@ -255,6 +264,7 @@ def evolve_at_lowz(
                     )
                 )
                 heat_rate_list[ind_inj:] += n_primary_inj * heat_rates_hist  # [eV/s]
+                heat_pri_only[ind_inj:] += n_primary_inj * heat_rates_hist  # WQ: for testing primary injection heating
 
             # Find indices of electron spectrum corresponding to Ee_history
             # Add n_primary_inj to corresponding bins, conserving N and energy via
@@ -486,7 +496,7 @@ def evolve_at_lowz(
                     (N_scatter_out / cs_phot_rate_out.clip(min=1e-300)) @ cs_elec_matrix
                 ).sum(axis=0)
 
-                if len(dep_rs_future) > 0 and np.any(sec_elec_ICS > 0):
+                if len(dep_rs_future) > 0 and np.any(sec_elec_ICS > 1e-40):
                     nonzero_sec  = np.where(sec_elec_ICS > 1e-40)[0]
                     Ee_secondary = eng_elec[nonzero_sec]
                     Ee_prev_sec = Ee_secondary.copy()
@@ -516,6 +526,9 @@ def evolve_at_lowz(
                             heat_rate_list[abs_idx] += np.sum(
                                 sec_elec_ICS[nonzero_sec] * heat_rates_sec
                             )
+                            heat_comp_only[abs_idx] += np.sum(
+                                sec_elec_ICS[nonzero_sec] * heat_rates_sec
+                            ) # WQ: for testing CS secondary heating
                         Ee_prev_sec = Ee_future.copy()
 
                         # Add electrons to spectrum
@@ -541,9 +554,11 @@ def evolve_at_lowz(
 
         # Calculate change to temperature, setting problematic heating rates to 0
         heat_rate_interp = interp1d(rs_list, np.nan_to_num(heat_rate_list, nan=0.0, posinf=0.0, neginf=0.0), bounds_error=False, fill_value=0)
+        heat_pri_interp = interp1d(rs_list, np.nan_to_num(heat_pri_only, nan=0.0, posinf=0.0, neginf=0.0), bounds_error=False, fill_value=0) # WQ: for testing primary injection heating
+        heat_comp_interp = interp1d(rs_list, np.nan_to_num(heat_comp_only, nan=0.0, posinf=0.0, neginf=0.0), bounds_error=False, fill_value=0) # WQ: for testing CS secondary heating
 
         def dTdz(rs, T): # in eV
-            return - heat_rate_interp(rs) * 2 / 3 / (2 + phys.chi) / phys.hubble(rs) / rs # 2 + 3*phys.chi?
+            return - heat_rate_interp(rs) * (phys.nB / phys.nH) * 2 / 3 / (2 + 3 * phys.chi) / phys.hubble(rs) / rs
         delTsol = solve_ivp(dTdz, [start_rs, end_rs], [0.0], dense_output=True)
         # print(f"DEBUG solve_ivp: start_rs={start_rs}, end_rs={end_rs}, success={delTsol.success}, n_segments={len(delTsol.sol.interpolants)}, message='{delTsol.message}'")
 
@@ -568,6 +583,16 @@ def evolve_at_lowz(
                 DM_process, rs_list, mDM=mDM, lifetime=lifetime, sigmav=sigmav
             ) / (phys.nB * rs_list**3)
         )
+        f_pri = heat_pri_only / (
+            phys.inj_rate(
+                DM_process, rs_list, mDM=mDM, lifetime=lifetime, sigmav=sigmav
+            ) / (phys.nB * rs_list**3)
+        ) # WQ: for testing primary injection heating
+        f_comp = heat_comp_only / (
+            phys.inj_rate(
+                DM_process, rs_list, mDM=mDM, lifetime=lifetime, sigmav=sigmav
+            ) / (phys.nB * rs_list**3)
+        ) # WQ: for testing CS secondary heating
 
     if verbose:
         print("...done!")
@@ -583,6 +608,8 @@ def evolve_at_lowz(
     if include_heating:
         res['y'] = ypar
         res['f_heat'] = f_heat
+        res['f_pri'] = f_pri # WQ: for testing primary injection heating
+        res['f_comp'] = f_comp # WQ: for testing CS secondary heating
 
     return res
 
@@ -615,7 +642,8 @@ def electron_energy_loss_rate(rs, Ee, xe):
     beta = np.sqrt(1 - 1 / gamma**2)
 
     # Calculate the individual cooling terms
-    adiabatic = 2 * phys.hubble(rs) * Ee # [eV / s]
+    # adiabatic = 2 * phys.hubble(rs) * Ee # [eV / s] # WQ: only true for nonrelativistic electrons!
+    adiabatic = phys.hubble(rs) * Ee * (Ee + 2 * phys.me) / (Ee + phys.me) # [eV/s]
     ICS = (4/3) * phys.thomson_xsec * phys.c * gamma**2 * beta**2 * phys.CMB_eng_density(phys.TCMB(rs)) # [eV / s]
     heating = phys.elec_heating_engloss_rate(Ee, xe, rs) # [eV / s]
     return - (adiabatic + ICS + heating)
@@ -1402,7 +1430,8 @@ def comparison_lowz_v_DH(
         init_cond = (1, phys.chi, phys.Tm_std(start_rs)),
         coarsen_factor=8, rtol=1e-6, nmax=10, iterations=3,
         reion_switch=False, reion_method='Puchwein', heat_switch=True,
-        distort=True, fexc_switch=True, reprocess_distortion=True
+        distort=True, fexc_switch=True, reprocess_distortion=True,
+        compute_fs_method='He'
     )
 
     result_near4_DH = main.evolve(
@@ -1412,7 +1441,8 @@ def comparison_lowz_v_DH(
         init_cond = (1, phys.chi, phys.Tm_std(start_rs)),
         coarsen_factor=8, rtol=1e-6, nmax=10, iterations=3,
         reion_switch=False, reion_method='Puchwein', heat_switch=True,
-        distort=True, fexc_switch=True, reprocess_distortion=True
+        distort=True, fexc_switch=True, reprocess_distortion=True,
+        compute_fs_method='He'
     )
 
     return result, extra_ICS, extra_y_dist, result_near4_DHstd, result_near4_DH
@@ -1583,7 +1613,7 @@ def _signed_log_interpolator(axes, values, floor_below_max=30):
 
 def distortion_from_tfs(
     primary='elec', DM_process='decay', mDM=None, lifetime=None, sigmav=None, 
-    start_rs=4.0, end_rs=1.0, dlnz=0.016,
+    start_rs=4.0, end_rs=1.0, dlnz=0.128,
     include_y_in_dist=True,
     tf_dir="/Users/viviesque/Dropbox (MIT)/Research/CLASS-DarkHistory/Updated DarkAges Transfer Functions/low-z/"
 ):
@@ -1620,7 +1650,7 @@ def distortion_from_tfs(
     """
     ### Get list of redshifts to evolve over
     rs_list = np.exp(np.arange(np.log(start_rs), np.log(end_rs), -dlnz))
-    dlnz = - np.log(rs_list[1] / rs_list[0])
+    # dlnz = - np.log(rs_list[1] / rs_list[0])
 
     ### Get the injection history for this particular model
     if DM_process == 'decay':
@@ -1646,7 +1676,7 @@ def distortion_from_tfs(
     # Interpolate to get the values at the correct injection energy and redshifts.
     # tf's in units of 10^10 cm^3 Jy/sr
     rs_axis, freq_axis, E_axis, tf_nony_elec, tf_nony_phot = load_tf(
-        tf_dir + "tf_nony_eps-7_mass_scan_lowz.dat" #, (9, 500, 20)
+        tf_dir + "tf_nony_eps-7_mass_scan_summed_lowz.dat" #, (9, 500, 20)
     )
 
     if primary == 'elec':
